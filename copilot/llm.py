@@ -4,15 +4,22 @@ with local Ollama as fallback.
 If the primary hasn't answered within CLOUD_TIMEOUT_S, Ollama is started in parallel and
 the first finished answer wins. After repeated errors (or a quota error) a breaker skips
 the primary for a cooldown so offline mode costs no extra latency.
+
+Ollama works on one request at a time, so local calls queue here by priority: a question or
+a translation goes before background calls instead of timing out behind them at Ollama.
 """
 
 import asyncio
+import heapq
+import itertools
 import json
 import re
 import time
 
 from . import config
 from .providers import build_providers
+
+ASK, TRANSLATE, BACKGROUND = 0, 1, 2  # local call priorities, lowest first
 
 
 def _closed(schema):
@@ -69,10 +76,41 @@ def parse_json(text):
     return None
 
 
+class Turns:
+    """One holder at a time; waiters get their turn by (priority, arrival)."""
+
+    def __init__(self):
+        self._busy = False
+        self._waiting = []  # heap of (priority, seq, future)
+        self._seq = itertools.count()
+
+    async def acquire(self, priority):
+        if not self._busy:
+            self._busy = True
+            return
+        turn = asyncio.get_running_loop().create_future()
+        heapq.heappush(self._waiting, (priority, next(self._seq), turn))
+        try:
+            await turn  # release() hands the turn over without freeing it in between
+        except asyncio.CancelledError:
+            if not turn.cancelled():  # cancelled right after getting the turn: pass it on
+                self.release()
+            raise
+
+    def release(self):
+        while self._waiting:
+            turn = heapq.heappop(self._waiting)[2]
+            if not turn.done():  # skip waiters that were cancelled
+                turn.set_result(None)
+                return
+        self._busy = False
+
+
 class LLM:
     def __init__(self, providers=None):
         self.providers = {p.id: p for p in (providers or build_providers())}
         self.fallback = self.providers["ollama"]
+        self._local_turns = Turns()
         self._fails = 0
         self._skip_until = 0.0
         self.note = ""  # why the primary is currently skipped, shown in the UI
@@ -132,7 +170,14 @@ class LLM:
     def label(self, engine):
         return self.providers[engine].label
 
-    async def generate(self, system, prompt, schema=None):
+    async def _local(self, system, prompt, schema, priority):
+        await self._local_turns.acquire(priority)
+        try:
+            return await self.fallback.complete(system, prompt, schema)
+        finally:
+            self._local_turns.release()
+
+    async def generate(self, system, prompt, schema=None, priority=BACKGROUND):
         """Returns (text, engine_id, seconds). schema set -> JSON mode.
 
         The primary gets CLOUD_TIMEOUT_S on its own. If it hasn't answered by then, Ollama
@@ -141,13 +186,14 @@ class LLM:
         """
         start = time.monotonic()
         if not self.primary_available:
-            return await self.fallback.complete(system, prompt, schema), self.fallback.id, time.monotonic() - start
+            return (await self._local(system, prompt, schema, priority), self.fallback.id,
+                    time.monotonic() - start)
 
         primary = self.primary
         tasks = {asyncio.ensure_future(primary.complete(system, prompt, schema)): primary}
         done, _ = await asyncio.wait(tasks, timeout=config.CLOUD_TIMEOUT_S)
         if not done:
-            tasks[asyncio.ensure_future(self.fallback.complete(system, prompt, schema))] = self.fallback
+            tasks[asyncio.ensure_future(self._local(system, prompt, schema, priority))] = self.fallback
 
         error = None
         while tasks:
@@ -165,7 +211,7 @@ class LLM:
                 if provider is primary:
                     self._primary_failed(primary, error)
                     if not tasks:  # failed before the hedge started
-                        tasks[asyncio.ensure_future(self.fallback.complete(system, prompt, schema))] = self.fallback
+                        tasks[asyncio.ensure_future(self._local(system, prompt, schema, priority))] = self.fallback
         raise error
 
     def _primary_failed(self, provider, error):
@@ -181,8 +227,8 @@ class LLM:
             self.note = f"{provider.label}-Fehler, Pause {config.BREAKER_COOLDOWN_S} s"
         print(f"{provider.label} failed ({type(error).__name__}: {str(error)[:300]}) - using Ollama")
 
-    async def generate_json(self, system, prompt, schema=SUGGESTION_SCHEMA):
-        text, engine, secs = await self.generate(system, prompt, schema)
+    async def generate_json(self, system, prompt, schema=SUGGESTION_SCHEMA, priority=BACKGROUND):
+        text, engine, secs = await self.generate(system, prompt, schema, priority)
         return parse_json(text), engine, secs
 
     async def warmup(self):

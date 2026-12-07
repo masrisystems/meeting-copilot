@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 from . import config, export
 from .audio import PARTICIPANT
+from .llm import ASK, TRANSLATE
 from .memory import Memory, summarize
 from .transcript import Transcript, new_session_path
 
@@ -54,6 +55,7 @@ class Assistant:
         self.audio_error = ""
         self.cards = []  # suggestions and answers of this meeting, for the meeting record
         self.started = None
+        self.last_voice = 0.0  # monotonic time of the last transcribed speech, for auto_stop()
 
     # --- meeting ---------------------------------------------------------------
     def start_meeting(self):
@@ -65,6 +67,7 @@ class Assistant:
         self.memory = Memory(session.with_suffix(".memory.md"))
         self.cards = []
         self.started = time.time()
+        self.last_voice = time.monotonic()
         self.emit({"type": "reset"})
         self.emit({"type": "memory", "text": self.memory.render()})
         self.active = True
@@ -85,15 +88,22 @@ class Assistant:
         ended = time.time()
         meeting = SimpleNamespace(transcript=transcript, memory=memory, llm=self.llm,
                                   emit=lambda e: current() and self.emit(e))
-        try:
-            await asyncio.wait_for(summarize(meeting), 30)
-        except asyncio.TimeoutError:
-            pass  # save with the last memory
+        # No extra time limit: the LLM call has its own timeout, and a CPU-only Ollama needs
+        # well over 30 s for a meeting's last minutes. On an error the record keeps the last memory.
+        await summarize(meeting)
         path = export.write(transcript, memory, self.facts, cards, started, ended)
         if path:
             print(f"Saved:    {path}")
             if current():
                 self.emit({"type": "saved", "path": str(path)})
+
+    async def auto_stop(self, check_s=30):
+        """Background loop started by __main__: ends a meeting after AUTO_STOP_S without speech."""
+        while True:
+            await asyncio.sleep(check_s)
+            if self.active and config.AUTO_STOP_S and time.monotonic() - self.last_voice >= config.AUTO_STOP_S:
+                print(f"Auto-stop: no speech for {round(config.AUTO_STOP_S / 60)} min")
+                self.stop_meeting()
 
     def set_mic(self, on):
         self.mic_on = on
@@ -122,6 +132,7 @@ class Assistant:
 
     # --- input ---------------------------------------------------------------
     def on_segment(self, seg):
+        self.last_voice = time.monotonic()
         turn, new_turn, retracted = self.transcript.add(seg)
         for rid in retracted:
             self.emit({"type": "retract", "id": rid})
@@ -214,7 +225,7 @@ class Assistant:
                   + f"\n\n[USER QUESTION]\n{query}")
         try:
             result, engine, secs = await self.llm.generate_json(self.system + ASK_ADDENDUM + self.language_rule,
-                                                                prompt)
+                                                                prompt, priority=ASK)
         except Exception as e:
             self.emit({"type": "error", "text": f"LLM: {str(e) or type(e).__name__}"})
             return
@@ -238,7 +249,8 @@ class Assistant:
             if time.monotonic() - queued > config.TRANSLATE_MAX_WAIT_S:
                 return
             try:
-                text, engine, secs = await self.llm.generate(TRANSLATE_SYSTEM.format(target=target), seg.text)
+                text, engine, secs = await self.llm.generate(TRANSLATE_SYSTEM.format(target=target), seg.text,
+                                                             priority=TRANSLATE)
             except Exception as e:
                 self.emit({"type": "error", "text": f"Translation: {str(e) or type(e).__name__}"})
                 return

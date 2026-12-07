@@ -136,6 +136,7 @@ async def main(args):
 
     asyncio.ensure_future(llm.warmup())
     asyncio.ensure_future(memory.run(assistant))
+    asyncio.ensure_future(assistant.auto_stop())
     asyncio.ensure_future(rag.watch(assistant.kb, hub.publish))
 
     async def ollama_status():

@@ -38,7 +38,7 @@ def render(segments, memory, facts, cards, started, ended):
         f"# Meeting {time.strftime('%Y-%m-%d %H:%M', start)}",
         "",
         "## Zusammenfassung",
-        memory.text or "(keine, das Gespräch war zu kurz)",
+        memory.text or "(keine: zu wenig gesagt, oder die KI hat nicht geantwortet)",
         "",
         "## Fakten",
         facts.render(),

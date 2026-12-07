@@ -183,12 +183,19 @@ class KnowledgeBase:
         return "\n\n".join(lines) or "(keine Treffer)"
 
 
+KB_TIP = ("Lege Markdown-Dateien (.md) in diesen Ordner, z. B. Produkte, Preise, FAQ oder deinen Lebenslauf.\n"
+          "Sie werden sofort durchsucht.\n")
+
+
 async def watch(kb, emit):
     """In the app: bring the index up to date, then re-index on every change, so edits apply
     without a restart. Emits {"type": "kb", "files": n} (0 = show the first-run hint)."""
     from watchfiles import awatch
 
     config.KB_DIR.mkdir(exist_ok=True)
+    tip = config.KB_DIR / "LIESMICH.txt"  # .txt is not indexed
+    if not tip.exists():
+        tip.write_text(KB_TIP, encoding="utf-8")
     emit({"type": "kb", "files": await asyncio.to_thread(sync), "dir": str(config.KB_DIR)})
     kb.reload()
     await asyncio.to_thread(kb.context, "warmup")  # loads the embedder once the index is current

@@ -287,8 +287,7 @@ function renderNotice() {
   if (saved) items.push(`<div class="n info">Meeting gespeichert: ${esc(saved.split(/[\\/]/).pop())}
     <button class="link" data-open="meetings">Ordner öffnen</button></div>`);
   if (ollamaNote) items.push(`<div class="n warn">${esc(ollamaNote)}</div>`);
-  if (kb && kb.files === 0) items.push(`<div class="n info">Deine Wissensbasis ist noch leer. Lege Markdown-Dateien
-    (.md) in den Ordner, z. B. Produkte, Preise, FAQ oder deinen Lebenslauf. Sie werden sofort durchsucht.
+  if (kb && kb.files === 0) items.push(`<div class="n info">Wissensbasis leer.
     <button class="link" data-open="notes">Ordner öffnen</button></div>`);
   $("notice").innerHTML = items.join("");
 }

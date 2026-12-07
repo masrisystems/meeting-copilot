@@ -80,7 +80,7 @@ CUSTOM_MODEL = _env("CUSTOM_MODEL", "")
 
 OLLAMA_URL = _env("OLLAMA_URL", "http://127.0.0.1:11434")
 OLLAMA_MODEL = _env("OLLAMA_MODEL", "granite4:7b-a1b-h")
-OLLAMA_TIMEOUT_S = 30
+OLLAMA_TIMEOUT_S = 90  # a suggestion takes about 30 s on a CPU without a usable GPU
 TRANSLATE_MAX_WAIT_S = 10  # translations run one at a time; a line waiting longer is skipped
 
 # --- Assistant ---
@@ -93,6 +93,7 @@ SINGLE_SUGGESTION = _env("SINGLE_SUGGESTION", "false").lower() in ("1", "true", 
 SUGGESTION_READ_S = float(_env("SUGGESTION_READ_S", "10"))  # a new card waits this long before replacing one
 MEMORY_INTERVAL_S = int(_env("MEMORY_INTERVAL", "300"))  # rolling meeting summary every 5 min
 MEMORY_MIN_WORDS = 40  # skip the update when little was said
+AUTO_STOP_S = float(_env("AUTO_STOP_MIN", "10")) * 60  # end a meeting after this long without speech; 0 = never
 
 # --- Knowledge / facts ---
 # Your own data (git-ignored). Starts empty; examples/ holds samples you can copy in.

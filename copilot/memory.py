@@ -44,7 +44,8 @@ async def run(assistant, interval=config.MEMORY_INTERVAL_S):
     """Background loop started by __main__."""
     while True:
         await asyncio.sleep(interval)
-        await summarize(assistant)
+        if assistant.active:  # a stopped meeting was summarized once by stop_meeting()
+            await summarize(assistant)
 
 
 async def summarize(assistant):
@@ -55,7 +56,7 @@ async def summarize(assistant):
     try:
         text, engine, secs = await assistant.llm.generate(MEMORY_SYSTEM, memory.prompt(new))
     except Exception as e:
-        assistant.emit({"type": "error", "text": f"Memory: {e}"})
+        assistant.emit({"type": "error", "text": f"Memory: {str(e) or type(e).__name__}"})
         return
     memory.update(text, new)
     assistant.emit({"type": "memory", "text": memory.text, "engine": engine, "ms": round(secs * 1000)})

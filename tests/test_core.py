@@ -7,7 +7,7 @@ from copilot import config
 from copilot.facts import Facts
 import httpx
 
-from copilot.llm import LLM, SUGGESTION_SCHEMA, parse_json
+from copilot.llm import ASK, BACKGROUND, LLM, SUGGESTION_SCHEMA, TRANSLATE, parse_json
 from copilot.providers import GeminiProvider, Provider
 from copilot.rag import split_text
 from copilot.hotkeys import to_pynput, to_win32
@@ -172,6 +172,31 @@ def test_gemini_quota_429_skips_primary_for_retry_delay(monkeypatch):
     assert "1042 min" in client.note
 
 
+def test_local_calls_run_one_at_a_time_questions_first(monkeypatch):
+    monkeypatch.setattr(config, "LLM_PROVIDER", "ollama")
+    order = []
+
+    class RecordingOllama(FakeProvider):
+        async def complete(self, system, prompt, schema=None):
+            order.append(prompt)
+            return await super().complete(system, prompt, schema)
+
+    client = LLM([RecordingOllama("ollama", 0.05)])
+
+    async def run():
+        running = asyncio.ensure_future(client.generate("s", "proactive"))
+        await asyncio.sleep(0.01)
+        gone = asyncio.ensure_future(client.generate("s", "cancelled", priority=ASK))
+        queued = [asyncio.ensure_future(client.generate("s", p, priority=prio))
+                  for p, prio in (("memory", BACKGROUND), ("translation", TRANSLATE), ("question", ASK))]
+        await asyncio.sleep(0)
+        gone.cancel()
+        await asyncio.gather(running, *queued)
+
+    asyncio.run(run())
+    assert order == ["proactive", "question", "translation", "memory"]
+
+
 def test_http_429_uses_retry_after_header():
     class Resp:
         headers = {"retry-after": "30"}
@@ -261,6 +286,28 @@ def test_memory_summarizes_only_new_segments(tmp_path):
     assert "Ende März" not in calls[1].split("[NEW TRANSCRIPT]")[1]  # only the new part
     assert "- Zusammenfassung 1" in calls[1]  # previous memory is carried forward
     assert a.events[-1]["type"] == "memory"
+
+
+def test_memory_loop_skips_stopped_meetings(monkeypatch):
+    from copilot import memory
+
+    runs = []
+
+    async def fake_summarize(assistant):
+        runs.append(assistant.active)
+
+    monkeypatch.setattr(memory, "summarize", fake_summarize)
+    a = SimpleNamespace(active=False)
+
+    async def run():
+        loop = asyncio.ensure_future(memory.run(a, interval=0.01))
+        await asyncio.sleep(0.05)
+        a.active = True
+        await asyncio.sleep(0.05)
+        loop.cancel()
+
+    asyncio.run(run())
+    assert runs and all(runs)
 
 
 def test_kb_sources_include_extra_files_and_folders(tmp_path, monkeypatch):
@@ -436,6 +483,55 @@ def test_meeting_record_is_saved_on_stop(tmp_path, monkeypatch):
     assert events[-1] == {"type": "saved", "path": str(record)}
 
 
+def test_meeting_record_waits_for_a_slow_summary(tmp_path, monkeypatch):
+    from copilot import assistant as assistant_module
+
+    cap = SimpleNamespace(mic=FakeSource(), loopback=FakeSource())
+    cap.sources = [cap.mic, cap.loopback]
+    a, _ = _meeting_assistant(tmp_path, monkeypatch, lambda: cap)
+    monkeypatch.setattr(config, "MEETINGS_DIR", tmp_path / "meetings")
+    real_wait_for = asyncio.wait_for
+
+    async def slow_summarize(meeting):
+        await asyncio.sleep(0.05)
+        meeting.memory.text = "- Website bis März"
+
+    monkeypatch.setattr(assistant_module, "summarize", slow_summarize)
+    # a summary limit would be hit by this sleep if _save still capped it
+    monkeypatch.setattr(asyncio, "wait_for", lambda aw, timeout: real_wait_for(aw, min(timeout, 0.01)))
+
+    async def run():
+        a.start_meeting()
+        a.on_segment(seg("Participant", "Wir brauchen die Website bis März.", 1.0))
+        await a.stop_meeting()
+
+    asyncio.run(run())
+    [record] = (tmp_path / "meetings").iterdir()
+    assert "- Website bis März" in record.read_text(encoding="utf-8")
+
+
+def test_meeting_ends_after_silence_and_is_saved(tmp_path, monkeypatch):
+    cap = SimpleNamespace(mic=FakeSource(), loopback=FakeSource())
+    cap.sources = [cap.mic, cap.loopback]
+    a, events = _meeting_assistant(tmp_path, monkeypatch, lambda: cap)
+    monkeypatch.setattr(config, "MEETINGS_DIR", tmp_path / "meetings")
+    monkeypatch.setattr(config, "AUTO_STOP_S", 0.1)
+
+    async def run():
+        watch = asyncio.ensure_future(a.auto_stop(check_s=0.02))
+        a.start_meeting()
+        for _ in range(4):  # speech keeps it running
+            a.on_segment(seg("Participant", "Wir sprechen noch.", 1.0))
+            await asyncio.sleep(0.05)
+        assert a.active
+        await asyncio.sleep(0.2)
+        watch.cancel()
+
+    asyncio.run(run())
+    assert not a.active and not cap.loopback.open
+    assert any(e["type"] == "saved" for e in events)
+
+
 def test_empty_meeting_writes_no_record(tmp_path, monkeypatch):
     cap = SimpleNamespace(mic=FakeSource(), loopback=FakeSource())
     cap.sources = [cap.mic, cap.loopback]
@@ -455,7 +551,7 @@ def test_translation_goes_into_your_language_and_from_it_into_the_second(tmp_pat
     targets = []
 
     class FakeLLM:
-        async def generate(self, system, prompt):
+        async def generate(self, system, prompt, priority=None):
             targets.append(system.split("'")[-2])
             return "x", "ollama", 0.1
 
@@ -473,7 +569,7 @@ def test_translations_run_one_at_a_time_and_stale_lines_are_skipped(tmp_path, mo
     calls = []
 
     class SlowLLM:
-        async def generate(self, system, prompt):
+        async def generate(self, system, prompt, priority=None):
             calls.append(prompt)
             await asyncio.sleep(0.2)
             return prompt, "ollama", 0.2
