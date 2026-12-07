@@ -195,6 +195,7 @@ class OllamaProvider(Provider):
             "model": self.model,
             "stream": False,
             "keep_alive": "30m",
+            "think": False,  # thinking models (qwen3.5) would spend most of the time reasoning
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
             "options": {"temperature": 0.3},
         }
